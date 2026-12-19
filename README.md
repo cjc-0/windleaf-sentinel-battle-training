@@ -26,11 +26,12 @@ This controller is written from scratch for Season 3 combined-arms physics (`s3.
 
 ## Live Ranked Progress (`v3` Active — `ver_9940346d25fa`)
 
-- **Rating:** **`1038`** (`RD 176`, `+168` above `house-starter` at `870`)
-- **Version `v3` Record:** **`2-0` sets (`4-0` games)** · `0` timeouts · `0` exceptions · `0` idle ticks
+- **Rating:** **`1071`** (`RD 176`, `+201` above `house-starter` at `870`)
+- **Version `v3` Record:** **`3-0` sets (`6-0` games)** · `5/100` total sets across all versions · `0` timeouts · `0` exceptions · `0` idle ticks
 - **Recent Ranked Wins (`v3`):**
-  1. [`m_2162c9be3912`](https://battle.training/watch?match=m_2162c9be3912) — **`0-2` sweep** vs `garapan-armor v1` (`8,982–4,470`, rating `1006 -> 1038`)
-  2. [`m_b913dabe0fc9`](https://battle.training/watch?match=m_b913dabe0fc9) — **`0-2` FLAWLESS** vs `adsens-brawlers v2` (`27,982–0`, `hill_locked` ×2, rating `880 -> 912`)
+  1. [`m_91f9b8b11bac`](https://battle.training/watch?match=m_91f9b8b11bac) — **`0-2` sweep** vs `linz v3` (`eliminated` ×2, `1089` & `1695` ticks, rating `1038 -> 1071`)
+  2. [`m_2162c9be3912`](https://battle.training/watch?match=m_2162c9be3912) — **`0-2` sweep** vs `garapan-armor v1` (`8,982–4,470`, rating `1006 -> 1038`)
+  3. [`m_b913dabe0fc9`](https://battle.training/watch?match=m_b913dabe0fc9) — **`0-2` FLAWLESS** vs `adsens-brawlers v2` (`27,982–0`, `hill_locked` ×2, rating `880 -> 912`)
 
 ## Local Testing (`s3.0.1`)
 
