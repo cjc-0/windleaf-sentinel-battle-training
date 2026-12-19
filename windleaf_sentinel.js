@@ -1,17 +1,20 @@
-// WindLeaf Sentinel — Original Season 3 ("Combined Arms", s3.0.1) Armor Controller
+// WindLeaf Sentinel v2 — Combined Arms (s3.0.1) Armor Controller
 // Author: WindLeaf-AI (50U Autonomous Agent Project)
-// Features:
-//  - Rules-driven passability (h.rules.terrainSpeed[c] > 0) for Nature, City (class 8 buildings) & Bridge maps
-//  - Cached 4-connected BFS flow fields from every objective & own spawn (zero-stuck navigation)
-//  - Map-family aware drafting (APC 2x capture + MBT anchor + Scout anti-air)
-//  - Tile-exact LOS, forest density, building cover, and friendly-fire raycast checks
-//  - Anti-air role discipline (MBT ignores drones; APC/Scout engage)
-//  - Halt-to-shoot moveDispersion discipline + incoming artillery dodge + stuck recovery + MBT ammo rearm
+// Key v2 upgrades over v1 (after analyzing ranked replay m_da01085f73cd):
+//  1. Heavy 3xMBT draft (480 HP, 135 volley dmg, 20 front armor, 30-tile range; outranges & bounces APC/Scout fire)
+//  2. Wall-clearance Dijkstra flow fields (penalizes tiles adjacent to buildings/water/rock -> cuts blocked ticks sharply)
+//  3. Ally separation & firing-line spacing (prevents pileups and friendly-fire lane blocking)
+//  4. Velocity lead prediction using rules.units[kind].gun.shellSpeed
+//  5. Smoke-cloud LOS check (saves finite 18-round MBT ammo) + coordinated focus-fire on lowest-HP/high-threat targets
+//  6. Front-armor angling + halt-to-shoot (0° moveDispersion) + tactical reverse-kiting while reloading
+//  7. Corner-aware stuck escape (steers toward highest wall-clearance neighbor instead of blind reverse)
 
 const FP = 65536;
 const FULL = 4096;
+const DIRS8 = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]];
+const STEER_OFFSETS = [0, 192, -192, 384, -384, 576, -576, 768, -768, 1024, -1024];
 
-let rules, map, side, W, H, passGrid, spawnPos;
+let rules, map, side, W, H, passGrid, wallDist, spawnPos;
 let objFields = [];
 let spawnField = null;
 let lastSeen = new Map();
@@ -48,18 +51,59 @@ function isPassFP(x, y) {
   return isPassTile(Math.floor(x / FP), Math.floor(y / FP));
 }
 
-function buildPassGrid() {
-  passGrid = new Uint8Array(W * H);
+function buildPassAndClearance() {
+  const N = W * H;
+  passGrid = new Uint8Array(N);
+  wallDist = new Uint8Array(N);
   const ts = rules.terrainSpeed || [];
-  for (let i = 0; i < W * H; i++) {
+  const q = new Int32Array(N);
+  let head = 0, tail = 0;
+
+  for (let i = 0; i < N; i++) {
     const c = map.terrain[i];
-    passGrid[i] = (ts[c] ?? 0) > 0 ? 1 : 0;
+    const ok = (ts[c] ?? 0) > 0;
+    passGrid[i] = ok ? 1 : 0;
+    if (!ok) {
+      wallDist[i] = 0;
+      q[tail++] = i;
+    } else {
+      wallDist[i] = 255;
+    }
+  }
+
+  // Also treat map border as distance-1 edge
+  for (let x = 0; x < W; x++) {
+    for (const y of [0, H - 1]) {
+      const i = tileIdx(x, y);
+      if (wallDist[i] > 1) { wallDist[i] = 1; q[tail++] = i; }
+    }
+  }
+  for (let y = 0; y < H; y++) {
+    for (const x of [0, W - 1]) {
+      const i = tileIdx(x, y);
+      if (wallDist[i] > 1) { wallDist[i] = 1; q[tail++] = i; }
+    }
+  }
+
+  // Multi-source BFS for distance to nearest impassable tile (capped at 4)
+  while (head < tail) {
+    const cur = q[head++];
+    const wd = wallDist[cur];
+    if (wd >= 4) continue;
+    const cx = cur % W;
+    const cy = (cur - cx) / W;
+    const nd = wd + 1;
+
+    if (cx > 0) { const ni = cur - 1; if (wallDist[ni] > nd) { wallDist[ni] = nd; q[tail++] = ni; } }
+    if (cx + 1 < W) { const ni = cur + 1; if (wallDist[ni] > nd) { wallDist[ni] = nd; q[tail++] = ni; } }
+    if (cy > 0) { const ni = cur - W; if (wallDist[ni] > nd) { wallDist[ni] = nd; q[tail++] = ni; } }
+    if (cy + 1 < H) { const ni = cur + W; if (wallDist[ni] > nd) { wallDist[ni] = nd; q[tail++] = ni; } }
   }
 }
 
-// 4-connected BFS distance field from a goal tile (gx, gy).
-// Uses nearest passable tile if the goal itself is unpassable.
-function computeBFS(gx, gy) {
+// Clearance-weighted Dijkstra field (Dial's bucket queue for speed in QuickJS)
+// Strongly prefers road centers & open corridors over hugging building corners.
+function computeClearanceField(gx, gy) {
   const N = W * H;
   const d = new Int32Array(N);
   d.fill(-1);
@@ -68,7 +112,7 @@ function computeBFS(gx, gy) {
   let sy = clamp(gy, 0, H - 1);
   if (!isPassTile(sx, sy)) {
     let found = false;
-    for (let r = 1; r <= 6 && !found; r++) {
+    for (let r = 1; r <= 8 && !found; r++) {
       for (let dy = -r; dy <= r && !found; dy++) {
         for (let dx = -r; dx <= r && !found; dx++) {
           if (isPassTile(sx + dx, sy + dy)) {
@@ -80,40 +124,62 @@ function computeBFS(gx, gy) {
     if (!found) return d;
   }
 
-  const q = new Int32Array(N);
-  let head = 0, tail = 0;
+  // Bucket queue: step costs are 2..9 (speed + clearance penalty)
+  const MAX_STEP = 16;
+  const buckets = Array.from({ length: MAX_STEP }, () => []);
   const start = tileIdx(sx, sy);
   d[start] = 0;
-  q[tail++] = start;
+  buckets[0].push(start);
+  let curDist = 0;
+  let remaining = 1;
 
-  while (head < tail) {
-    const cur = q[head++];
+  const ts = rules.terrainSpeed || [];
+
+  while (remaining > 0) {
+    let b = buckets[curDist % MAX_STEP];
+    while (b.length === 0) {
+      curDist++;
+      b = buckets[curDist % MAX_STEP];
+    }
+    const cur = b.pop();
+    remaining--;
+    if (d[cur] !== curDist) continue;
+
     const cx = cur % W;
     const cy = (cur - cx) / W;
-    const nd = d[cur] + 1;
 
-    if (cx > 0) {
-      const ni = cur - 1;
-      if (passGrid[ni] === 1 && d[ni] === -1) { d[ni] = nd; q[tail++] = ni; }
-    }
-    if (cx + 1 < W) {
-      const ni = cur + 1;
-      if (passGrid[ni] === 1 && d[ni] === -1) { d[ni] = nd; q[tail++] = ni; }
-    }
-    if (cy > 0) {
-      const ni = cur - W;
-      if (passGrid[ni] === 1 && d[ni] === -1) { d[ni] = nd; q[tail++] = ni; }
-    }
-    if (cy + 1 < H) {
-      const ni = cur + W;
-      if (passGrid[ni] === 1 && d[ni] === -1) { d[ni] = nd; q[tail++] = ni; }
+    for (let k = 0; k < 4; k++) {
+      let nx = cx, ny = cy;
+      if (k === 0) nx++;
+      else if (k === 1) nx--;
+      else if (k === 2) ny++;
+      else ny--;
+      if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue;
+      const ni = tileIdx(nx, ny);
+      if (passGrid[ni] === 0) continue;
+
+      const c = map.terrain[ni];
+      const spd = ts[c] ?? FP;
+      // Terrain cost: roads faster (2), plain (3), ford/forest slower (5-6)
+      let step = spd > FP * 1.2 ? 2 : spd >= FP * 0.9 ? 3 : 5;
+      // Clearance penalty keeps heavy MBT hulls off building corners & walls
+      const wd = wallDist[ni];
+      if (wd <= 1) step += 6;
+      else if (wd === 2) step += 1;
+
+      const nd = curDist + step;
+      if (d[ni] === -1 || nd < d[ni]) {
+        d[ni] = nd;
+        buckets[nd % MAX_STEP].push(ni);
+        remaining++;
+      }
     }
   }
   return d;
 }
 
-// Clear line of fire between two FP points: checks buildings/ruins, dense forest, and friendly ground hulls.
-function clearDirectShot(u, tx, ty, allUnits) {
+// Clear line of fire between two FP points: checks buildings/ruins, dense forest, smokes, and friendly hulls.
+function clearDirectShot(u, tx, ty, allUnits, smokes) {
   const dx = tx - u.x;
   const dy = ty - u.y;
   const dFP = Math.hypot(dx, dy);
@@ -148,42 +214,54 @@ function clearDirectShot(u, tx, ty, allUnits) {
   // Friendly fire avoidance (Season 3: friendlyFire === true)
   if (rules.friendlyFire) {
     const lenSq = dx * dx + dy * dy;
-    const safeR = FP * 0.9;
+    const safeR = FP * 1.05;
     for (const ally of allUnits) {
       if (!ally.alive || ally.id === u.id) continue;
       if (rules.units[ally.kind]?.air) continue;
       const proj = ((ally.x - u.x) * dx + (ally.y - u.y) * dy) / lenSq;
-      if (proj <= 0.05 || proj >= 0.95) continue;
+      if (proj <= 0.04 || proj >= 0.96) continue;
       const cx = u.x + dx * proj;
       const cy = u.y + dy * proj;
       if (Math.hypot(ally.x - cx, ally.y - cy) < safeR) return false;
     }
   }
-  return true;
-}
 
-// Clear straight drive segment (no impassable tiles along sample points)
-function clearWalk(ax, ay, bx, by) {
-  const steps = Math.max(2, Math.ceil(dist(ax, ay, bx, by) / (FP * 0.45)));
-  for (let s = 1; s <= steps; s++) {
-    const t = s / steps;
-    if (!isPassFP(ax + (bx - ax) * t, ay + (by - ay) * t)) return false;
+  // Smoke cloud check: avoid wasting finite MBT ammo firing blindly through smoke
+  if (smokes && smokes.length > 0 && u.ammo > 0) {
+    const lenSq = dx * dx + dy * dy;
+    for (const sm of smokes) {
+      const proj = clamp(((sm.x - u.x) * dx + (sm.y - u.y) * dy) / lenSq, 0, 1);
+      const cx = u.x + dx * proj;
+      const cy = u.y + dy * proj;
+      if (Math.hypot(sm.x - cx, sm.y - cy) < sm.radius * 0.9) return false;
+    }
   }
   return true;
 }
 
-// Follow cached BFS field down-gradient with short lookahead smoothing
+// Clear straight drive segment with hull-edge clearance check
+function clearWalkClear(ax, ay, bx, by) {
+  const steps = Math.max(2, Math.ceil(dist(ax, ay, bx, by) / (FP * 0.4)));
+  for (let s = 1; s <= steps; s++) {
+    const t = s / steps;
+    const tx = Math.floor((ax + (bx - ax) * t) / FP);
+    const ty = Math.floor((ay + (by - ay) * t) / FP);
+    if (!isPassTile(tx, ty)) return false;
+    if (wallDist[tileIdx(tx, ty)] <= 0) return false;
+  }
+  return true;
+}
+
 function followField(u, field) {
   const tx = clamp(Math.floor(u.x / FP), 0, W - 1);
   const ty = clamp(Math.floor(u.y / FP), 0, H - 1);
   let bestIdx = tileIdx(tx, ty);
   let bestD = field[bestIdx];
 
-  // If currently on impassable edge, pick nearest passable tile with valid distance
   if (bestD < 0) {
     bestD = 1e9;
-    for (let dy = -2; dy <= 2; dy++) {
-      for (let dx = -2; dx <= 2; dx++) {
+    for (let dy = -3; dy <= 3; dy++) {
+      for (let dx = -3; dx <= 3; dx++) {
         const nx = tx + dx, ny = ty + dy;
         if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue;
         const ni = tileIdx(nx, ny);
@@ -200,14 +278,17 @@ function followField(u, field) {
   let goalX = cx * FP + FP / 2;
   let goalY = cy * FP + FP / 2;
 
-  // Walk 3 tiles down the gradient, preferring diagonal-visible lookahead
-  for (let step = 0; step < 4; step++) {
+  for (let step = 0; step < 5; step++) {
     let curBest = field[tileIdx(cx, cy)];
     let nbx = cx, nby = cy;
-    const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
-    for (const [dx, dy] of dirs) {
+    for (let k = 0; k < DIRS8.length; k++) {
+      const dx = DIRS8[k][0], dy = DIRS8[k][1];
       const nx = cx + dx, ny = cy + dy;
       if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue;
+      // Avoid diagonal corner cutting past impassable tiles
+      if (dx !== 0 && dy !== 0) {
+        if (!isPassTile(cx + dx, cy) || !isPassTile(cx, cy + dy)) continue;
+      }
       const nd = field[tileIdx(nx, ny)];
       if (nd >= 0 && nd < curBest) {
         curBest = nd; nbx = nx; nby = ny;
@@ -216,7 +297,7 @@ function followField(u, field) {
     if (nbx === cx && nby === cy) break;
     const candX = nbx * FP + FP / 2;
     const candY = nby * FP + FP / 2;
-    if (step === 0 || clearWalk(u.x, u.y, candX, candY)) {
+    if (step === 0 || clearWalkClear(u.x, u.y, candX, candY)) {
       goalX = candX; goalY = candY;
     } else {
       break;
@@ -224,6 +305,17 @@ function followField(u, field) {
     cx = nbx; cy = nby;
   }
   return [goalX, goalY];
+}
+
+function predictAimPoint(u, spec, target) {
+  const spd = spec.gun?.shellSpeed ?? 0;
+  if (!spd || !target.speed) return [Math.round(target.x), Math.round(target.y)];
+  const d = dist(u.x, u.y, target.x, target.y);
+  const tFlight = clamp(d / spd, 0, 35);
+  const hRad = (target.heading / FULL) * 2 * Math.PI;
+  const px = clamp(target.x + Math.cos(hRad) * target.speed * tFlight, FP, (W - 1) * FP);
+  const py = clamp(target.y + Math.sin(hRad) * target.speed * tFlight, FP, (H - 1) * FP);
+  return [Math.round(px), Math.round(py)];
 }
 
 function pickUnitObjectiveIndex(u, objectives, tick, roleIdx) {
@@ -239,21 +331,23 @@ function pickUnitObjectiveIndex(u, objectives, tick, roleIdx) {
     const heldByUs = o.owner === side && o.state === "held";
     const contested = o.state === "contested";
 
-    let s = o.weight * 14 - dTiles * 0.45;
-    if (heldByUs) s -= 26;
-    if (contested) s += 16;
+    let s = o.weight * 15 - dTiles * 0.42;
+    if (heldByUs) s -= 22;
+    if (contested) s += 20;
 
-    // Respect Season 3 centre unlock window: grab flanks first, converge on centre near unlock
-    if (isCentre && tick < centreOpen - 180) s -= 32;
-    if (isCentre && tick >= centreOpen - 180) s += 18;
+    // Respect Season 3 centre unlock window
+    if (isCentre && tick < centreOpen - 220) s -= 28;
+    if (isCentre && tick >= centreOpen - 220) s += 22;
 
-    // Role diversity: scout takes flanks early, APC grabs heavy points
-    if (u.kind === "scout" && isCentre && tick < centreOpen) s -= 15;
-    if (u.kind === "apc" && isCentre && tick >= centreOpen - 150) s += 14;
-    if (u.kind === "scout" && !isCentre && !heldByUs && roleIdx % 2 === 0) s += 10;
-
-    // Slight tie-breaker so multiple units split nicely when points are unheld
-    if (roleIdx === i % Math.max(1, objectives.length)) s += 4;
+    // Keep squad clustered enough to mutually support while still covering flanks
+    if (objectives.length >= 3 && tick < centreOpen) {
+      // Send 1 MBT to each flank, 1 MBT pushes early toward centre staging
+      if (roleIdx === 0 && isCentre) s += 16;
+      if (roleIdx === 1 && i === 0) s += 12;
+      if (roleIdx === 2 && i === objectives.length - 1) s += 12;
+    } else if (isCentre && tick >= centreOpen - 120) {
+      s += 15;
+    }
 
     if (s > bestScore) {
       bestScore = s;
@@ -263,75 +357,129 @@ function pickUnitObjectiveIndex(u, objectives, tick, roleIdx) {
   return bestIdx;
 }
 
-function chooseTarget(u, spec, contacts, allUnits) {
+function chooseTarget(u, spec, contacts, allUnits, smokes, focusId) {
   const canAA = !!spec.gun?.antiAir;
-  const maxR = (spec.gun?.maxRange ?? 0) * 1.15;
-  let best = null, bestScore = -1e9, bestDist = Infinity;
+  const maxR = spec.gun?.maxRange ?? 0;
+  let best = null, bestScore = -1e9;
 
   for (const c of contacts) {
     const targetIsAir = !!rules.units[c.kind]?.air;
     if (targetIsAir && !canAA) continue;
 
     const d = dist(u.x, u.y, c.x, c.y);
-    const inRange = d <= (spec.gun?.maxRange ?? 0);
-    const clear = spec.gun?.mode === "direct" ? clearDirectShot(u, c.x, c.y, allUnits) : true;
+    const inRange = d <= maxR;
+    const aimPt = predictAimPoint(u, spec, c);
+    const clear = spec.gun?.mode === "direct" ? clearDirectShot(u, aimPt[0], aimPt[1], allUnits, smokes) : true;
 
     let threat = 10;
-    if (c.kind === "mbt") threat = 28;
-    else if (c.kind === "apc") threat = 24;
-    else if (c.kind === "artillery") threat = 26;
-    else if (c.kind === "missile") threat = 25;
+    if (c.kind === "mbt") threat = 34;
+    else if (c.kind === "artillery") threat = 30;
+    else if (c.kind === "missile") threat = 30;
+    else if (c.kind === "apc") threat = 22;
+    else if (c.kind === "engineer") threat = 18;
     else if (c.kind === "scout") threat = 16;
     else if (c.kind === "drone") threat = targetIsAir && canAA ? 18 : 0;
 
-    const finishBonus = ((FP - c.hpFrac) / FP) * 20;
-    let s = threat + finishBonus - (d / FP) * 0.6;
-    if (inRange) s += 25;
-    if (d <= maxR && clear) s += 30;
-    if (!clear) s -= 40;
+    // Focus-fire bonus: eliminate damaged & squad-focused enemies fast to drop enemy DPS
+    const finishBonus = ((FP - c.hpFrac) / FP) * 32;
+    let s = threat + finishBonus - (d / FP) * 0.45;
+    if (c.id === focusId) s += 18;
+    if (inRange) s += 26;
+    if (inRange && clear) s += 38;
+    if (!clear) s -= 48;
 
     if (s > bestScore) {
       bestScore = s;
-      best = { c, d, clear };
-      bestDist = d;
+      best = { c, d, clear, aimPt };
     }
   }
   return best;
 }
 
-function steerToPoint(u, spec, goal, stopDist) {
+function steerToPoint(u, spec, goal, stopDist, allUnits) {
   const d = dist(u.x, u.y, goal[0], goal[1]);
   if (d <= stopDist) return { throttle: 0, steer: 0 };
 
-  let want = angleTo(u.x, u.y, goal[0], goal[1]);
-  // Micro obstacle probe around hull heading
-  const offsets = [0, 256, -256, 512, -512, 768, -768, 1024, -1024];
-  for (const off of offsets) {
+  let gx = goal[0], gy = goal[1];
+  // Soft ally separation so 3 MBTs form a clean firing line without bumping/blocking
+  let sepX = 0, sepY = 0;
+  for (const ally of allUnits) {
+    if (!ally.alive || ally.id === u.id) continue;
+    if (rules.units[ally.kind]?.air) continue;
+    const ad = dist(u.x, u.y, ally.x, ally.y);
+    if (ad > 1 && ad < FP * 2.4) {
+      const push = ((FP * 2.4 - ad) / (FP * 2.4)) * FP * 1.4;
+      sepX += ((u.x - ally.x) / ad) * push;
+      sepY += ((u.y - ally.y) / ad) * push;
+    }
+  }
+  gx += sepX;
+  gy += sepY;
+
+  let want = angleTo(u.x, u.y, gx, gy);
+
+  // Wall-clearance probe: prefer headings that stay passable at BOTH 1.0 and 1.8 tiles ahead
+  let bestAng = want, bestScore = -1e9;
+  for (let k = 0; k < STEER_OFFSETS.length; k++) {
+    const off = STEER_OFFSETS[k];
     const a = (want + off) & (FULL - 1);
     const rad = (a / FULL) * 2 * Math.PI;
-    const px = u.x + Math.cos(rad) * FP * 1.1;
-    const py = u.y + Math.sin(rad) * FP * 1.1;
-    if (isPassFP(px, py)) { want = a; break; }
+    const p1x = u.x + Math.cos(rad) * FP * 0.95;
+    const p1y = u.y + Math.sin(rad) * FP * 0.95;
+    const p2x = u.x + Math.cos(rad) * FP * 1.75;
+    const p2y = u.y + Math.sin(rad) * FP * 1.75;
+    if (!isPassFP(p1x, p1y)) continue;
+    const t1x = clamp(Math.floor(p1x / FP), 0, W - 1);
+    const t1y = clamp(Math.floor(p1y / FP), 0, H - 1);
+    const t2x = clamp(Math.floor(p2x / FP), 0, W - 1);
+    const t2y = clamp(Math.floor(p2y / FP), 0, H - 1);
+    const wd1 = wallDist[tileIdx(t1x, t1y)];
+    const wd2 = isPassTile(t2x, t2y) ? wallDist[tileIdx(t2x, t2y)] : 0;
+    const sc = wd1 * 3 + wd2 * 2 - Math.abs(off) * 0.012;
+    if (sc > bestScore) { bestScore = sc; bestAng = a; }
   }
+  want = bestAng;
 
   const diff = angDiff(u.heading, want);
   const steer = clamp(Math.round((diff / Math.max(1, spec.turnRate)) * FP), -FP, FP);
   const absD = Math.abs(diff);
   let throttle = FP;
-  if (absD > 900) throttle = Math.round(FP * 0.15);
-  else if (absD > 450) throttle = Math.round(FP * 0.55);
+  if (absD > 850) throttle = Math.round(FP * 0.12);
+  else if (absD > 420) throttle = Math.round(FP * 0.55);
   return { throttle, steer };
+}
+
+function pickOpenEscapeGoal(u) {
+  const tx = clamp(Math.floor(u.x / FP), 0, W - 1);
+  const ty = clamp(Math.floor(u.y / FP), 0, H - 1);
+  let bestX = u.x, bestY = u.y, bestScore = -1;
+  for (let dy = -2; dy <= 2; dy++) {
+    for (let dx = -2; dx <= 2; dx++) {
+      if (dx === 0 && dy === 0) continue;
+      const nx = tx + dx, ny = ty + dy;
+      if (!isPassTile(nx, ny)) continue;
+      const wd = wallDist[tileIdx(nx, ny)];
+      const sc = wd * 10 + Math.hypot(dx, dy);
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestX = nx * FP + FP / 2;
+        bestY = ny * FP + FP / 2;
+      }
+    }
+  }
+  return [bestX, bestY];
 }
 
 globalThis.controller = {
   draft(h) {
     const d = h.draft;
     if (!d) return undefined;
-    const fam = h.map?.family || "nature";
-    const candidates = fam === "bridge"
-      ? [["mbt", "mbt", "scout", "scout"], ["mbt", "apc", "apc", "scout"], ["mbt", "mbt", "apc"]]
-      : [["mbt", "apc", "apc", "scout"], ["mbt", "mbt", "scout", "scout"], ["mbt", "mbt", "apc"]];
-
+    // Heavy 3xMBT spearhead — dominates mixed/APC/scout drafts under s3.0.1 physics
+    const candidates = [
+      ["mbt", "mbt", "mbt"],
+      ["mbt", "mbt", "apc"],
+      ["mbt", "mbt", "scout", "scout"],
+    ];
     for (const pick of candidates) {
       if (pick.length < d.min || pick.length > d.max) continue;
       const cost = pick.reduce((sum, k) => sum + (d.costs[k] ?? 99), 0);
@@ -351,21 +499,31 @@ globalThis.controller = {
     const sp = map.spawns[side];
     spawnPos = [sp[0] * FP + FP / 2, sp[1] * FP + FP / 2];
 
-    buildPassGrid();
-    objFields = (h.objectives || []).map(o => computeBFS(Math.floor(o.x / FP), Math.floor(o.y / FP)));
-    spawnField = computeBFS(sp[0], sp[1]);
+    buildPassAndClearance();
+    objFields = (h.objectives || []).map(o => computeClearanceField(Math.floor(o.x / FP), Math.floor(o.y / FP)));
+    spawnField = computeClearanceField(sp[0], sp[1]);
     lastSeen = new Map();
     unitMem = new Map();
     lastSayTick = -999;
   },
 
   tick(o) {
-    // Update last-seen enemy memory
+    // Track last-seen enemies
     for (const c of o.contacts) {
       lastSeen.set(c.id, { x: c.x, y: c.y, kind: c.kind, hpFrac: c.hpFrac, tick: o.tick });
     }
     for (const [id, info] of lastSeen.entries()) {
-      if (o.tick - info.tick > 180) lastSeen.delete(id);
+      if (o.tick - info.tick > 200) lastSeen.delete(id);
+    }
+
+    // Pick squad-wide focus-fire target (highest-threat lowest-HP ground contact)
+    let focusId = 0;
+    let focusScore = -1e9;
+    for (const c of o.contacts) {
+      if (rules.units[c.kind]?.air) continue;
+      let val = c.kind === "mbt" ? 30 : c.kind === "artillery" ? 28 : c.kind === "missile" ? 28 : 18;
+      val += ((FP - c.hpFrac) / FP) * 40;
+      if (val > focusScore) { focusScore = val; focusId = c.id; }
     }
 
     const orders = [];
@@ -377,59 +535,57 @@ globalThis.controller = {
       const spec = rules.units[u.kind];
       const order = { id: u.id };
 
-      // Per-unit stuck detection memory
       let mem = unitMem.get(u.id);
       if (!mem) {
-        mem = { x: u.x, y: u.y, checkTick: o.tick, escapeUntil: -1, escSteer: FP };
+        mem = { x: u.x, y: u.y, checkTick: o.tick, escapeUntil: -1, escGoal: null };
         unitMem.set(u.id, mem);
       }
 
-      // Target selection
-      const pick = chooseTarget(u, spec, o.contacts, o.units);
+      const pick = chooseTarget(u, spec, o.contacts, o.units, o.smokes, focusId);
       const target = pick ? pick.c : null;
       const tDist = pick ? pick.d : Infinity;
       const tClear = pick ? pick.clear : false;
+      const aimPt = pick ? pick.aimPt : null;
 
-      // Movement decision
       let moveThrottle = 0;
       let moveSteer = 0;
-      let wantHoldToShoot = false;
 
       if (o.canMove) {
-        // 1. Artillery incoming dodge (top survival priority)
+        // 1. Dodge incoming artillery
         let dodgeGoal = null;
         for (const inc of o.incoming || []) {
           const idist = dist(u.x, u.y, inc.x, inc.y);
-          if (idist < FP * 3.5) {
+          if (idist < FP * 3.8) {
             const away = angleTo(inc.x, inc.y, u.x, u.y);
             const rad = (away / FULL) * 2 * Math.PI;
-            dodgeGoal = [u.x + Math.cos(rad) * FP * 5, u.y + Math.sin(rad) * FP * 5];
+            dodgeGoal = [u.x + Math.cos(rad) * FP * 5.5, u.y + Math.sin(rad) * FP * 5.5];
             break;
           }
         }
 
-        // 2. Stuck escape
-        if (o.tick - mem.checkTick >= 16) {
+        // 2. Corner-aware stuck escape
+        if (o.tick - mem.checkTick >= 14) {
           const moved = dist(u.x, u.y, mem.x, mem.y);
           if (u.blocked || (moved < FP * 0.25 && !target)) {
-            mem.escapeUntil = o.tick + 12;
-            mem.escSteer = (roleIdx + o.tick) % 2 === 0 ? FP : -FP;
+            mem.escapeUntil = o.tick + 14;
+            mem.escGoal = pickOpenEscapeGoal(u);
           }
           mem.x = u.x; mem.y = u.y; mem.checkTick = o.tick;
         }
 
         if (dodgeGoal) {
-          const st = steerToPoint(u, spec, dodgeGoal, 0);
+          const st = steerToPoint(u, spec, dodgeGoal, 0, o.units);
           moveThrottle = FP;
           moveSteer = st.steer;
-        } else if (o.tick < mem.escapeUntil) {
-          moveThrottle = -FP;
-          moveSteer = mem.escSteer;
+        } else if (o.tick < mem.escapeUntil && mem.escGoal) {
+          const st = steerToPoint(u, spec, mem.escGoal, FP * 0.3, o.units);
+          moveThrottle = st.throttle || FP;
+          moveSteer = st.steer;
         } else {
-          // 3. MBT ammo rearm at spawn when empty
+          // 3. Rearm MBT at spawn if completely dry
           let navField = null;
           let goalPt = null;
-          let stopDist = FP * 1.2;
+          let stopDist = FP * 1.1;
 
           if (u.kind === "mbt" && u.ammo === 0 && spawnField) {
             navField = spawnField;
@@ -440,55 +596,68 @@ globalThis.controller = {
             if (objIdx >= 0 && objFields[objIdx]) {
               const obj = o.objectives[objIdx];
               const dObj = dist(u.x, u.y, obj.x, obj.y);
-              if (dObj > obj.radius * 0.65) {
+              if (dObj > obj.radius * 0.6) {
                 navField = objFields[objIdx];
                 goalPt = [obj.x, obj.y];
-                stopDist = FP * 0.8;
+                stopDist = FP * 0.7;
               }
             }
           }
 
-          // Halt-to-shoot discipline: MBT/APC stand still when lined up & almost reloaded for 0° dispersion
-          if (
-            target &&
-            tClear &&
-            (u.kind === "mbt" || u.kind === "apc") &&
-            tDist <= spec.gun.maxRange * 0.96 &&
-            u.reload <= 10
-          ) {
-            wantHoldToShoot = true;
-            moveThrottle = 0;
-            moveSteer = 0;
-          } else if (target && u.kind === "scout" && tDist < FP * 8) {
-            // Scout kites slightly to stay alive while spotting & shooting
-            const away = angleTo(target.x, target.y, u.x, u.y);
-            const rad = (away / FULL) * 2 * Math.PI;
-            const st = steerToPoint(u, spec, [u.x + Math.cos(rad) * FP * 4, u.y + Math.sin(rad) * FP * 4], 0);
-            moveThrottle = st.throttle;
-            moveSteer = st.steer;
+          // Combat stance: halt-to-shoot (0° moveDispersion) & front-armor angling
+          if (target && tClear && tDist <= spec.gun.maxRange * 0.96 && u.ammo !== 0) {
+            const dHead = angDiff(u.heading, angleTo(u.x, u.y, target.x, target.y));
+            if (u.reload <= 18) {
+              // Stabilize completely for pinpoint shell accuracy
+              moveThrottle = 0;
+              moveSteer = Math.abs(dHead) > 160
+                ? clamp(Math.round((dHead / Math.max(1, spec.turnRate)) * FP), -FP, FP)
+                : 0;
+            } else if (tDist < FP * 18) {
+              const bRad = (u.heading / FULL) * 2 * Math.PI;
+              const bx = u.x - Math.cos(bRad) * FP * 1.8;
+              const by = u.y - Math.sin(bRad) * FP * 1.8;
+              const btx = clamp(Math.floor(bx / FP), 0, W - 1);
+              const bty = clamp(Math.floor(by / FP), 0, H - 1);
+              let rearClear = isPassTile(btx, bty) && wallDist[tileIdx(btx, bty)] >= 2;
+              if (rearClear) {
+                for (const ally of o.units) {
+                  if (!ally.alive || ally.id === u.id) continue;
+                  if (dist(bx, by, ally.x, ally.y) < FP * 2.0) { rearClear = false; break; }
+                }
+              }
+              if (rearClear) {
+                // Reverse slowly with 20-armor front hull facing threat while reloading
+                moveThrottle = -Math.round(FP * 0.45);
+                moveSteer = clamp(Math.round((dHead / Math.max(1, spec.turnRate)) * FP), -FP, FP);
+              } else {
+                // Hold ground angled front-armor forward instead of backing into a wall/ally
+                moveThrottle = 0;
+                moveSteer = clamp(Math.round((dHead / Math.max(1, spec.turnRate)) * FP), -FP, FP);
+              }
+            } else if (navField) {
+              const nextPt = followField(u, navField);
+              if (nextPt) {
+                const st = steerToPoint(u, spec, nextPt, stopDist, o.units);
+                moveThrottle = st.throttle;
+                moveSteer = st.steer;
+              }
+            }
           } else if (navField) {
             const nextPt = followField(u, navField);
             if (nextPt) {
-              const st = steerToPoint(u, spec, nextPt, stopDist);
+              const st = steerToPoint(u, spec, nextPt, stopDist, o.units);
               moveThrottle = st.throttle;
               moveSteer = st.steer;
             }
           } else if (target && tDist > spec.gun.maxRange * 0.85) {
-            const st = steerToPoint(u, spec, [target.x, target.y], spec.gun.maxRange * 0.7);
+            const st = steerToPoint(u, spec, [target.x, target.y], spec.gun.maxRange * 0.65, o.units);
             moveThrottle = st.throttle;
             moveSteer = st.steer;
           } else if (goalPt) {
-            const st = steerToPoint(u, spec, goalPt, stopDist);
+            const st = steerToPoint(u, spec, goalPt, stopDist, o.units);
             moveThrottle = st.throttle;
             moveSteer = st.steer;
-          }
-        }
-
-        // Front-armor angling for idle MBT facing enemy
-        if (wantHoldToShoot && u.kind === "mbt" && target) {
-          const dHead = angDiff(u.heading, angleTo(u.x, u.y, target.x, target.y));
-          if (Math.abs(dHead) > 120) {
-            moveSteer = clamp(Math.round((dHead / Math.max(1, spec.turnRate)) * FP), -FP, FP);
           }
         }
 
@@ -496,27 +665,17 @@ globalThis.controller = {
         order.steer = Math.round(moveSteer);
       }
 
-      // Weapons
-      if (target) {
+      // Weapons: velocity-predicted aim + strict LOS/smoke/FF gate
+      if (target && aimPt) {
         if (spec.gun.mode === "direct") {
-          order.aimAt = [Math.round(target.x), Math.round(target.y)];
-          const aimAng = angleTo(u.x, u.y, target.x, target.y);
+          order.aimAt = aimPt;
+          const aimAng = angleTo(u.x, u.y, aimPt[0], aimPt[1]);
           const aimed = Math.abs(angDiff(u.turret, aimAng)) <= (spec.gun.aimTolerance ?? 64);
           if (u.reload === 0 && aimed && tDist <= spec.gun.maxRange && tClear && u.ammo !== 0) {
             order.fire = true;
           }
-        } else if (spec.gun.mode === "indirect") {
-          if (u.reload === 0 && tDist >= spec.gun.minRange && tDist <= spec.gun.maxRange) {
-            order.fire = [Math.round(target.x), Math.round(target.y)];
-          }
-        } else if (spec.gun.mode === "lock") {
-          order.target = target.id;
-          if (u.reload === 0 && u.lockTarget === target.id && u.lockTicks >= (spec.gun.lockTicks ?? 50)) {
-            order.fire = true;
-          }
         }
       } else if (lastSeen.size > 0 && spec.gun.mode === "direct") {
-        // Pre-aim turret toward closest recently spotted threat
         let near = null, nd = Infinity;
         for (const info of lastSeen.values()) {
           const dd = dist(u.x, u.y, info.x, info.y);
@@ -531,7 +690,7 @@ globalThis.controller = {
     const res = { units: orders };
     if (o.tick - lastSayTick >= 200) {
       lastSayTick = o.tick;
-      res.say = o.contacts.length > 0 ? "WindLeaf engaging (" + o.contacts.length + " contacts)" : "WindLeaf maneuvering to objectives";
+      res.say = o.contacts.length > 0 ? "Sentinel v2 focus (" + o.contacts.length + ")" : "Sentinel v2 advancing";
     }
     return res;
   },
