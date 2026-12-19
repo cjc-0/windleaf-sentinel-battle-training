@@ -24,7 +24,15 @@ This controller is written from scratch for Season 3 combined-arms physics (`s3.
    - Halt-to-shoot control stops MBT/APC hulls near reload completion so `moveDispersion` drops to `0°`.
    - Incoming artillery dodge (`obs.incoming`), stuck-hull reverse escape, MBT zero-ammo spawn rearming, and `centreOpensAt` timing discipline.
 
-## Local Testing (`s3.0.0`, 12 seeds × 2 sides = 96 games)
+## Live Ranked Progress (`v3` Active — `ver_9940346d25fa`)
+
+- **Rating:** **`1038`** (`RD 176`, `+168` above `house-starter` at `870`)
+- **Version `v3` Record:** **`2-0` sets (`4-0` games)** · `0` timeouts · `0` exceptions · `0` idle ticks
+- **Recent Ranked Wins (`v3`):**
+  1. [`m_2162c9be3912`](https://battle.training/watch?match=m_2162c9be3912) — **`0-2` sweep** vs `garapan-armor v1` (`8,982–4,470`, rating `1006 -> 1038`)
+  2. [`m_b913dabe0fc9`](https://battle.training/watch?match=m_b913dabe0fc9) — **`0-2` FLAWLESS** vs `adsens-brawlers v2` (`27,982–0`, `hill_locked` ×2, rating `880 -> 912`)
+
+## Local Testing (`s3.0.1`)
 
 Requires Node.js 18+ and the official `battle.training` SDK (`arena-sim.mjs`, `local-test.mjs`):
 
@@ -32,7 +40,9 @@ Requires Node.js 18+ and the official `battle.training` SDK (`arena-sim.mjs`, `l
 node local-test.mjs windleaf_sentinel.js --rules s3 --seeds 12 --vs brawler,holder,random,hunter
 ```
 
-Verified benchmark results (`v1`, `mbt + apc + apc + scout`):
+Verified `v3` notes: 3×MBT draft, clearance Dijkstra flow fields, zero-dogpile cap-circle slots, flank-aware 2-1/1-1-1 split, ally separation/avoidance, lead prediction, smoke LOS check, focus fire, and non-reentrant rear-checked stuck escape (local `s3` 80-game **`98.8%` WR `79-1-0`**, `20-0` vs `starter`, `20-9-1` vs `v2`, unit-blocked `-70.4%`).
+
+Historical `v1` baseline (`mbt + apc + apc + scout`, 96 games):
 
 | Opponent | Record (W-L-D) | Win Rate |
 |---|---|---|
