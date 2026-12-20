@@ -1,9 +1,9 @@
-// WindLeaf Sentinel v3 — Combined Arms (s3.0.1) Armor Controller
+// WindLeaf Sentinel v4 — Combined Arms (s3.0.1) Armor Controller
 // Author: WindLeaf-AI (50U Autonomous Agent Project)
-// Surgical upgrade over v2 (after ranked replay m_04191a7649d7: 725-27 dmg, 5-0 kills, lost 0-2 hill_locked from 14,411 "unit" blocked ticks):
-//  1. Zero-dogpile objective slots + flank-aware split (2 on centre spaced + 1 sweeping unowned flank; 1-1-1 when holding centre)
-//  2. Non-reentrant stuck escape (only triggers when not already escaping; checks rear passability before reversing; biases open tile toward objective)
-//  3. Keeps v2's proven 96.3% WR navigation (no 180° retreat, no infinite reverse loop into buildings) + full combat dominance
+// Surgical upgrade over v3 (diagnosed m_4847eae6af51_g1 vs jenny-arv-supply v8):
+//  1. EMA-smoothed enemy velocity tracking (prevents aim-lead swing against throttle-oscillating bots)
+//  2. Reload-window micro-jink + rear-clear hysteresis (stops reverse/stop snapping; settles to 0 throttle before shot tick)
+//  3. Eliminated 0.12-throttle spinning-duck penalty; keeps turret tracking & angled hull movement on fresh contacts
 
 const FP = 65536;
 const FULL = 4096;
@@ -15,6 +15,7 @@ let rules, map, side, W, H, passGrid, wallDist, spawnPos;
 let objFields = [];
 let spawnField = null;
 let lastSeen = new Map();
+let trackMap = new Map();
 let unitMem = new Map();
 let lastSayTick = -999;
 
@@ -292,12 +293,26 @@ function followField(u, field) {
 
 function predictAimPoint(u, spec, target) {
   const spd = spec.gun?.shellSpeed ?? 0;
-  if (!spd || !target.speed) return [Math.round(target.x), Math.round(target.y)];
+  if (!spd) return [Math.round(target.x), Math.round(target.y)];
   const d = dist(u.x, u.y, target.x, target.y);
-  const tFlight = clamp(d / spd, 0, 35);
-  const hRad = (target.heading / FULL) * 2 * Math.PI;
-  const px = clamp(target.x + Math.cos(hRad) * target.speed * tFlight, FP, (W - 1) * FP);
-  const py = clamp(target.y + Math.sin(hRad) * target.speed * tFlight, FP, (H - 1) * FP);
+  const tFlight = clamp(d / spd, 0, 32);
+
+  // Use EMA-smoothed observed velocity (resists instant throttle:+65536/-65536 jinkers)
+  const tr = trackMap.get(target.id);
+  let vx = 0, vy = 0;
+  if (tr && tr.samples >= 2) {
+    // Dampen lead strongly when target velocity is oscillating rapidly
+    const oscDamp = tr.reversals >= 2 ? 0.35 : 0.78;
+    vx = tr.vx * oscDamp;
+    vy = tr.vy * oscDamp;
+  } else if (target.speed) {
+    const hRad = (target.heading / FULL) * 2 * Math.PI;
+    vx = Math.cos(hRad) * target.speed * 0.5;
+    vy = Math.sin(hRad) * target.speed * 0.5;
+  }
+
+  const px = clamp(target.x + vx * tFlight, FP, (W - 1) * FP);
+  const py = clamp(target.y + vy * tFlight, FP, (H - 1) * FP);
   return [Math.round(px), Math.round(py)];
 }
 
@@ -466,8 +481,8 @@ function steerToPoint(u, spec, goal, stopDist, allUnits) {
   const steer = clamp(Math.round((diff / Math.max(1, spec.turnRate)) * FP), -FP, FP);
   const absD = Math.abs(diff);
   let throttle = FP;
-  if (absD > 850) throttle = Math.round(FP * 0.12);
-  else if (absD > 420) throttle = Math.round(FP * 0.55);
+  if (absD > 950) throttle = Math.round(FP * 0.32);
+  else if (absD > 450) throttle = Math.round(FP * 0.65);
   return { throttle, steer };
 }
 
@@ -532,6 +547,7 @@ globalThis.controller = {
     objFields = (h.objectives || []).map(o => computeClearanceField(Math.floor(o.x / FP), Math.floor(o.y / FP)));
     spawnField = computeClearanceField(sp[0], sp[1]);
     lastSeen = new Map();
+    trackMap = new Map();
     unitMem = new Map();
     lastSayTick = -999;
   },
@@ -539,9 +555,31 @@ globalThis.controller = {
   tick(o) {
     for (const c of o.contacts) {
       lastSeen.set(c.id, { x: c.x, y: c.y, kind: c.kind, hpFrac: c.hpFrac, tick: o.tick });
+      const prev = trackMap.get(c.id);
+      if (prev && o.tick > prev.tick && o.tick - prev.tick <= 12) {
+        const dt = o.tick - prev.tick;
+        const rvx = (c.x - prev.x) / dt;
+        const rvy = (c.y - prev.y) / dt;
+        const dot = rvx * prev.rawVx + rvy * prev.rawVy;
+        const reversals = dot < -(FP * FP * 0.002) ? Math.min(6, prev.reversals + 1) : Math.max(0, prev.reversals - 0.15);
+        const alpha = 0.35;
+        trackMap.set(c.id, {
+          x: c.x, y: c.y, tick: o.tick,
+          vx: prev.vx * (1 - alpha) + rvx * alpha,
+          vy: prev.vy * (1 - alpha) + rvy * alpha,
+          rawVx: rvx, rawVy: rvy,
+          samples: prev.samples + 1,
+          reversals,
+        });
+      } else {
+        trackMap.set(c.id, { x: c.x, y: c.y, tick: o.tick, vx: 0, vy: 0, rawVx: 0, rawVy: 0, samples: 1, reversals: 0 });
+      }
     }
     for (const [id, info] of lastSeen.entries()) {
       if (o.tick - info.tick > 200) lastSeen.delete(id);
+    }
+    for (const [id, tr] of trackMap.entries()) {
+      if (o.tick - tr.tick > 40) trackMap.delete(id);
     }
 
     let focusId = 0;
@@ -564,7 +602,7 @@ globalThis.controller = {
 
       let mem = unitMem.get(u.id);
       if (!mem) {
-        mem = { x: u.x, y: u.y, checkTick: o.tick, escapeUntil: -1, reverseUntil: -1, escGoal: null, escCount: 0 };
+        mem = { x: u.x, y: u.y, checkTick: o.tick, escapeUntil: -1, reverseUntil: -1, escGoal: null, escCount: 0, jinkDir: 1, jinkUntil: -1 };
         unitMem.set(u.id, mem);
       }
 
@@ -641,30 +679,33 @@ globalThis.controller = {
           if (target && tClear && tDist <= spec.gun.maxRange * 0.96 && u.ammo !== 0) {
             const dHead = angDiff(u.heading, angleTo(u.x, u.y, target.x, target.y));
             if (u.reload <= 18) {
+              // Settle hull completely before shot tick so dispersion collapses to minimum
               moveThrottle = 0;
               moveSteer = Math.abs(dHead) > 160
                 ? clamp(Math.round((dHead / Math.max(1, spec.turnRate)) * FP), -FP, FP)
                 : 0;
             } else if (tDist < FP * 18 && (!obj || obj.owner === side || !inObjRing)) {
-              const bRad = (u.heading / FULL) * 2 * Math.PI;
-              const bx = u.x - Math.cos(bRad) * FP * 1.8;
-              const by = u.y - Math.sin(bRad) * FP * 1.8;
-              const btx = clamp(Math.floor(bx / FP), 0, W - 1);
-              const bty = clamp(Math.floor(by / FP), 0, H - 1);
-              let rearClear = isPassTile(btx, bty) && wallDist[tileIdx(btx, bty)] >= 2;
-              if (rearClear) {
-                for (const ally of o.units) {
-                  if (!ally.alive || ally.id === u.id) continue;
-                  if (dist(bx, by, ally.x, ally.y) < FP * 2.0) { rearClear = false; break; }
+              // Reload-window kiting with latch hysteresis (no rearClear flap; never lunges into enemy focus fire)
+              if (o.tick >= mem.jinkUntil) {
+                const bRad = (u.heading / FULL) * 2 * Math.PI;
+                const bx = u.x - Math.cos(bRad) * FP * 1.9;
+                const by = u.y - Math.sin(bRad) * FP * 1.9;
+                const btx = clamp(Math.floor(bx / FP), 0, W - 1);
+                const bty = clamp(Math.floor(by / FP), 0, H - 1);
+                let rearOk = isPassTile(btx, bty) && wallDist[tileIdx(btx, bty)] >= 3;
+                if (rearOk) {
+                  for (const ally of o.units) {
+                    if (!ally.alive || ally.id === u.id) continue;
+                    if (dist(bx, by, ally.x, ally.y) < FP * 2.1) { rearOk = false; break; }
+                  }
                 }
+                mem.jinkDir = rearOk ? -1 : 0;
+                mem.jinkUntil = o.tick + 8;
               }
-              if (rearClear) {
-                moveThrottle = -Math.round(FP * 0.45);
-                moveSteer = clamp(Math.round((dHead / Math.max(1, spec.turnRate)) * FP), -FP, FP);
-              } else {
-                moveThrottle = 0;
-                moveSteer = clamp(Math.round((dHead / Math.max(1, spec.turnRate)) * FP), -FP, FP);
-              }
+              moveThrottle = mem.jinkDir < 0 ? -Math.round(FP * 0.48) : 0;
+              moveSteer = Math.abs(dHead) > 120
+                ? clamp(Math.round((dHead / Math.max(1, spec.turnRate)) * FP), -FP, FP)
+                : 0;
             } else if (navField) {
               const nextPt = followField(u, navField);
               if (nextPt) {
@@ -723,7 +764,7 @@ globalThis.controller = {
     const res = { units: orders };
     if (o.tick - lastSayTick >= 200) {
       lastSayTick = o.tick;
-      res.say = o.contacts.length > 0 ? "Sentinel v3 focus (" + o.contacts.length + ")" : "Sentinel v3 advancing";
+      res.say = o.contacts.length > 0 ? "Sentinel v4 focus (" + o.contacts.length + ")" : "Sentinel v4 advancing";
     }
     return res;
   },

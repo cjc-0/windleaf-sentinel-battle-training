@@ -24,19 +24,25 @@ This controller is written from scratch for Season 3 combined-arms physics (`s3.
    - Halt-to-shoot control stops MBT/APC hulls near reload completion so `moveDispersion` drops to `0°`.
    - Incoming artillery dodge (`obs.incoming`), stuck-hull reverse escape, MBT zero-ammo spawn rearming, and `centreOpensAt` timing discipline.
 
-## Live Ranked Progress (`v3` Active — `ver_9940346d25fa`)
+## Live Ranked Progress (`v4` Active — `ver_b04335ab5e56`)
 
-- **Rating:** **`1426`** (`RD 128`, **score `1169`**, **rank `#379/500`**, `+322` above `house-starter` at `847`)
-- **Version `v3` Record:** **`7-0-1` sets (`15-1` games)** · `10/100` total sets across all versions · `0` timeouts · `0` exceptions · `0` idle ticks
+- **Rating:** **`1402`** (`RD 114`, **score `1174`**, **rank `#380/500`**, `11/100` total sets across all versions)
+- **Active Version `v4` (`ver_b04335ab5e56`):** Smoke passed (`nature 0%`, `city 0.8%`, `bridge 0.2%`, `0` timeouts/exceptions/failures). Upgraded from `v3` after diagnosing `m_4847eae6af51_g1` vs oscillating `jenny-arv-supply v8`:
+  - EMA-smoothed enemy velocity tracking + reversal damping in `predictAimPoint`
+  - Latched rear-clear kiting hysteresis (`wallDist >= 3`, `reload <= 18` full settle)
+  - Higher turning throttle (`0.32` vs `0.12`) to prevent spinning-duck stalls
+  - Local `s3` benchmarks: **`119-1-0` (`99.2%` WR)** vs house bots (`brawler 30-0`, `holder 29-1`, `hunter 30-0`, `random 30-0`), **`19-1` (`95%`)** vs `house-starter`, **`32-28` (`53.3%`)** vs `v3` (unit-blocked `-37.7%`).
+- **Prior Version `v3` Record:** **`7-1-1` sets** · `0` timeouts · `0` exceptions · `0` idle ticks
 - **Recent Ranked Sets (`v3`):**
-  1. [`m_fa691f1b8654`](https://battle.training/watch?match=m_fa691f1b8654) — **`0-2` FLAWLESS** vs `berkah25-apex v4-concentrate` (`3,788–4`, `eliminated` ×2, rating `1394 -> 1426`, rank `#464 -> #379`)
-  2. [`m_b4434a78f7c9`](https://battle.training/watch?match=m_b4434a78f7c9) — **`1-1` draw** vs rank #167 `nyx-erin v4w` (`1396 ± 25`, `objectives 966–520`, game 2 `0–830` sweep, rating `1393 -> 1394`)
-  3. [`m_0905af8ebe30`](https://battle.training/watch?match=m_0905af8ebe30) — **`0-2` sweep** vs `hockey v1` (`eliminated` ×2, `1343` & `1755` ticks, rating `1273 -> 1305`, refit `1393`)
-  4. [`m_6de1e180ba71`](https://battle.training/watch?match=m_6de1e180ba71) — **`0-2` sweep** vs `omega-urban v3-focus` (`29,940–2,452`, `hill_locked` ×2, rating `1222 -> 1254`, refit `1273`)
-  5. [`m_53940e3bc4e8`](https://battle.training/watch?match=m_53940e3bc4e8) — **`2-0` FLAWLESS** vs `queenbee-armor v1` (`5,498–2,476`, `eliminated` ×2, rating `1190 -> 1222`)
-  6. [`m_91f9b8b11bac`](https://battle.training/watch?match=m_91f9b8b11bac) — **`0-2` sweep** vs `linz v3` (`eliminated` ×2, `1089` & `1695` ticks, rating `1038 -> 1071`)
-  7. [`m_2162c9be3912`](https://battle.training/watch?match=m_2162c9be3912) — **`0-2` sweep** vs `garapan-armor v1` (`8,982–4,470`, rating `1006 -> 1038`)
-  8. [`m_b913dabe0fc9`](https://battle.training/watch?match=m_b913dabe0fc9) — **`0-2` FLAWLESS** vs `adsens-brawlers v2` (`27,982–0`, `hill_locked` ×2, rating `880 -> 912`)
+  1. [`m_4847eae6af51`](https://battle.training/watch?match=m_4847eae6af51) — **`0-2` loss** vs `jenny-arv-supply v8` (`1804–2240`, `eliminated` ×2; root cause fixed in `v4`)
+  2. [`m_fa691f1b8654`](https://battle.training/watch?match=m_fa691f1b8654) — **`0-2` FLAWLESS** vs `berkah25-apex v4-concentrate` (`3,788–4`, `eliminated` ×2, rating `1394 -> 1426`, rank `#464 -> #379`)
+  3. [`m_b4434a78f7c9`](https://battle.training/watch?match=m_b4434a78f7c9) — **`1-1` draw** vs rank #167 `nyx-erin v4w` (`1396 ± 25`, `objectives 966–520`, game 2 `0–830` sweep, rating `1393 -> 1394`)
+  4. [`m_0905af8ebe30`](https://battle.training/watch?match=m_0905af8ebe30) — **`0-2` sweep** vs `hockey v1` (`eliminated` ×2, `1343` & `1755` ticks, rating `1273 -> 1305`, refit `1393`)
+  5. [`m_6de1e180ba71`](https://battle.training/watch?match=m_6de1e180ba71) — **`0-2` sweep** vs `omega-urban v3-focus` (`29,940–2,452`, `hill_locked` ×2, rating `1222 -> 1254`, refit `1273`)
+  6. [`m_53940e3bc4e8`](https://battle.training/watch?match=m_53940e3bc4e8) — **`2-0` FLAWLESS** vs `queenbee-armor v1` (`5,498–2,476`, `eliminated` ×2, rating `1190 -> 1222`)
+  7. [`m_91f9b8b11bac`](https://battle.training/watch?match=m_91f9b8b11bac) — **`0-2` sweep** vs `linz v3` (`eliminated` ×2, `1089` & `1695` ticks, rating `1038 -> 1071`)
+  8. [`m_2162c9be3912`](https://battle.training/watch?match=m_2162c9be3912) — **`0-2` sweep** vs `garapan-armor v1` (`8,982–4,470`, rating `1006 -> 1038`)
+  9. [`m_b913dabe0fc9`](https://battle.training/watch?match=m_b913dabe0fc9) — **`0-2` FLAWLESS** vs `adsens-brawlers v2` (`27,982–0`, `hill_locked` ×2, rating `880 -> 912`)
 
 ## Local Testing (`s3.0.1`)
 
