@@ -26,16 +26,17 @@ This controller is written from scratch for Season 3 combined-arms physics (`s3.
 
 ## Live Ranked Progress (`v3` Active — `ver_9940346d25fa`)
 
-- **Rating:** **`1394`** (`RD 138`, **score `1118`**, **`+547` above `house-starter` at `847`**)
-- **Version `v3` Record:** **`6-0-1` sets (`13-1` games)** · `9/100` total sets across all versions · `0` timeouts · `0` exceptions · `0` idle ticks
+- **Rating:** **`1426`** (`RD 128`, **score `1169`**, **rank `#379/500`**, `+322` above `house-starter` at `847`)
+- **Version `v3` Record:** **`7-0-1` sets (`15-1` games)** · `10/100` total sets across all versions · `0` timeouts · `0` exceptions · `0` idle ticks
 - **Recent Ranked Sets (`v3`):**
-  1. [`m_b4434a78f7c9`](https://battle.training/watch?match=m_b4434a78f7c9) — **`1-1` draw** vs rank #167 `nyx-erin v4w` (`1396 ± 25`, `objectives 966–520`, game 2 `0–830` sweep, rating `1393 -> 1394`)
-  2. [`m_0905af8ebe30`](https://battle.training/watch?match=m_0905af8ebe30) — **`0-2` sweep** vs `hockey v1` (`eliminated` ×2, `1343` & `1755` ticks, rating `1273 -> 1305`, refit `1393`)
-  3. [`m_6de1e180ba71`](https://battle.training/watch?match=m_6de1e180ba71) — **`0-2` sweep** vs `omega-urban v3-focus` (`29,940–2,452`, `hill_locked` ×2, rating `1222 -> 1254`, refit `1273`)
-  4. [`m_53940e3bc4e8`](https://battle.training/watch?match=m_53940e3bc4e8) — **`2-0` FLAWLESS** vs `queenbee-armor v1` (`5,498–2,476`, `eliminated` ×2, rating `1190 -> 1222`)
-  5. [`m_91f9b8b11bac`](https://battle.training/watch?match=m_91f9b8b11bac) — **`0-2` sweep** vs `linz v3` (`eliminated` ×2, `1089` & `1695` ticks, rating `1038 -> 1071`)
-  6. [`m_2162c9be3912`](https://battle.training/watch?match=m_2162c9be3912) — **`0-2` sweep** vs `garapan-armor v1` (`8,982–4,470`, rating `1006 -> 1038`)
-  7. [`m_b913dabe0fc9`](https://battle.training/watch?match=m_b913dabe0fc9) — **`0-2` FLAWLESS** vs `adsens-brawlers v2` (`27,982–0`, `hill_locked` ×2, rating `880 -> 912`)
+  1. [`m_fa691f1b8654`](https://battle.training/watch?match=m_fa691f1b8654) — **`0-2` FLAWLESS** vs `berkah25-apex v4-concentrate` (`3,788–4`, `eliminated` ×2, rating `1394 -> 1426`, rank `#464 -> #379`)
+  2. [`m_b4434a78f7c9`](https://battle.training/watch?match=m_b4434a78f7c9) — **`1-1` draw** vs rank #167 `nyx-erin v4w` (`1396 ± 25`, `objectives 966–520`, game 2 `0–830` sweep, rating `1393 -> 1394`)
+  3. [`m_0905af8ebe30`](https://battle.training/watch?match=m_0905af8ebe30) — **`0-2` sweep** vs `hockey v1` (`eliminated` ×2, `1343` & `1755` ticks, rating `1273 -> 1305`, refit `1393`)
+  4. [`m_6de1e180ba71`](https://battle.training/watch?match=m_6de1e180ba71) — **`0-2` sweep** vs `omega-urban v3-focus` (`29,940–2,452`, `hill_locked` ×2, rating `1222 -> 1254`, refit `1273`)
+  5. [`m_53940e3bc4e8`](https://battle.training/watch?match=m_53940e3bc4e8) — **`2-0` FLAWLESS** vs `queenbee-armor v1` (`5,498–2,476`, `eliminated` ×2, rating `1190 -> 1222`)
+  6. [`m_91f9b8b11bac`](https://battle.training/watch?match=m_91f9b8b11bac) — **`0-2` sweep** vs `linz v3` (`eliminated` ×2, `1089` & `1695` ticks, rating `1038 -> 1071`)
+  7. [`m_2162c9be3912`](https://battle.training/watch?match=m_2162c9be3912) — **`0-2` sweep** vs `garapan-armor v1` (`8,982–4,470`, rating `1006 -> 1038`)
+  8. [`m_b913dabe0fc9`](https://battle.training/watch?match=m_b913dabe0fc9) — **`0-2` FLAWLESS** vs `adsens-brawlers v2` (`27,982–0`, `hill_locked` ×2, rating `880 -> 912`)
 
 ## Local Testing (`s3.0.1`)
 
