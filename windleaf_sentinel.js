@@ -1,9 +1,9 @@
-// WindLeaf Sentinel v4 — Combined Arms (s3.0.1) Armor Controller
+// WindLeaf Sentinel v5 — Combined Arms (s3.0.1) Armor Controller
 // Author: WindLeaf-AI (50U Autonomous Agent Project)
-// Surgical upgrade over v3 (diagnosed m_4847eae6af51_g1 vs jenny-arv-supply v8):
-//  1. EMA-smoothed enemy velocity tracking (prevents aim-lead swing against throttle-oscillating bots)
-//  2. Reload-window micro-jink + rear-clear hysteresis (stops reverse/stop snapping; settles to 0 throttle before shot tick)
-//  3. Eliminated 0.12-throttle spinning-duck penalty; keeps turret tracking & angled hull movement on fresh contacts
+// Surgical upgrade over v4 (diagnosed m_7ea7b973e625_g1 vs shino-1 v14-s3):
+//  1. Anti-oscillation steer hysteresis (+2.2 prevSteerOff) + wall-safe fwdOk throttle (0.20 sharp turn) + continuous ally repulsion
+//  2. Never freeze 1v3 under fire: track hitTick + enemiesSeeing/alliesNear; reload<=10 settle, angled reverse (wallDist>=1) or spawnField retreat during 3.5s reload
+//  3. Early rollout squad cohesion (all 3 push centre approach before centreOpen-120 so 1 tank never feeds 3 MBTs)
 
 const FP = 65536;
 const FULL = 4096;
@@ -344,16 +344,16 @@ function assignObjectives(aliveUnits, objectives, contacts, tick) {
   const centreOpen = rules.centreOpensAt ?? 0;
 
   if (nObj >= 3 && sorted.length >= 3) {
-    // When centre is held uncontested OR not yet open, sweep flanks so we win hill_locked cleanly
+    // When centre is held uncontested, sweep flanks so we win hill_locked cleanly
     if (cHeld && !enemyAtCentre) {
       mapAssign.set(sorted[0].id, centreIdx);
       mapAssign.set(sorted[1].id, unownedFlanks[0] ?? flanks[0]);
       mapAssign.set(sorted[2].id, unownedFlanks[1] ?? unownedFlanks[0] ?? flanks[1]);
     } else if (tick < centreOpen - 120) {
-      // Early rollout: 2 push centre approach (spaced slots) + 1 grabs home flank
+      // Early rollout: keep all 3 together toward centre approach (never feed 1 unit into 3 MBTs!)
       mapAssign.set(sorted[0].id, centreIdx);
       mapAssign.set(sorted[1].id, centreIdx);
-      mapAssign.set(sorted[2].id, flanks[0]);
+      mapAssign.set(sorted[2].id, centreIdx);
     } else if (unownedFlanks.length > 0 && !enemyAtCentre) {
       // Centre open & clear of visible threats -> 2 lock centre, 1 sweeps nearest unowned flank
       mapAssign.set(sorted[0].id, centreIdx);
@@ -428,7 +428,7 @@ function chooseTarget(u, spec, contacts, allUnits, smokes, focusId) {
   return best;
 }
 
-function steerToPoint(u, spec, goal, stopDist, allUnits) {
+function steerToPoint(u, spec, goal, stopDist, allUnits, mem) {
   const d = dist(u.x, u.y, goal[0], goal[1]);
   if (d <= stopDist) return { throttle: 0, steer: 0 };
 
@@ -450,8 +450,9 @@ function steerToPoint(u, spec, goal, stopDist, allUnits) {
 
   let want = angleTo(u.x, u.y, gx, gy);
 
-  // Wall-clearance probe (±90° max so tanks never turn 180° back to spawn)
-  let bestAng = want, bestScore = -1e9;
+  // Wall-clearance probe (±90° max) with hysteresis to stop tick-to-tick steer oscillation
+  let bestAng = want, bestOff = 0, bestScore = -1e9;
+  const prevOff = mem ? mem.prevSteerOff : 0;
   for (let k = 0; k < STEER_OFFSETS.length; k++) {
     const off = STEER_OFFSETS[k];
     const a = (want + off) & (FULL - 1);
@@ -470,19 +471,25 @@ function steerToPoint(u, spec, goal, stopDist, allUnits) {
     let aPen = 0;
     for (const ally of allUnits) {
       if (!ally.alive || ally.id === u.id || rules.units[ally.kind]?.air) continue;
-      if (dist(p1x, p1y, ally.x, ally.y) < FP * 1.45) aPen += 14;
+      const ad = dist(p1x, p1y, ally.x, ally.y);
+      if (ad < FP * 1.85) aPen += (1.85 - ad / FP) * 18;
     }
-    const sc = wd1 * 3 + wd2 * 2 - aPen - Math.abs(off) * 0.014;
-    if (sc > bestScore) { bestScore = sc; bestAng = a; }
+    const hyst = off === prevOff ? 2.2 : 0;
+    const sc = wd1 * 3 + wd2 * 2 - aPen - Math.abs(off) * 0.014 + hyst;
+    if (sc > bestScore) { bestScore = sc; bestAng = a; bestOff = off; }
   }
+  if (mem) mem.prevSteerOff = bestOff;
   want = bestAng;
 
   const diff = angDiff(u.heading, want);
   const steer = clamp(Math.round((diff / Math.max(1, spec.turnRate)) * FP), -FP, FP);
   const absD = Math.abs(diff);
+  const hRad = (u.heading / FULL) * 2 * Math.PI;
+  const fwdOk = isPassFP(u.x + Math.cos(hRad) * FP * 0.9, u.y + Math.sin(hRad) * FP * 0.9);
   let throttle = FP;
-  if (absD > 950) throttle = Math.round(FP * 0.32);
-  else if (absD > 450) throttle = Math.round(FP * 0.65);
+  if (!fwdOk && absD > 300) throttle = 0;
+  else if (absD > 950) throttle = Math.round(FP * 0.20);
+  else if (absD > 450) throttle = Math.round(FP * 0.62);
   return { throttle, steer };
 }
 
@@ -602,9 +609,12 @@ globalThis.controller = {
 
       let mem = unitMem.get(u.id);
       if (!mem) {
-        mem = { x: u.x, y: u.y, checkTick: o.tick, escapeUntil: -1, reverseUntil: -1, escGoal: null, escCount: 0, jinkDir: 1, jinkUntil: -1 };
+        mem = { x: u.x, y: u.y, checkTick: o.tick, escapeUntil: -1, reverseUntil: -1, escGoal: null, escCount: 0, jinkDir: 1, jinkUntil: -1, jinkSteer: 0, prevSteerOff: 0, lastHp: u.hpFrac, hitTick: -999 };
         unitMem.set(u.id, mem);
       }
+      if (u.hpFrac < mem.lastHp - 500) mem.hitTick = o.tick;
+      mem.lastHp = u.hpFrac;
+      const takingFire = (o.tick - mem.hitTick) <= 55;
 
       const pick = chooseTarget(u, spec, o.contacts, o.units, o.smokes, focusId);
       const target = pick ? pick.c : null;
@@ -647,14 +657,14 @@ globalThis.controller = {
         }
 
         if (dodgeGoal) {
-          const st = steerToPoint(u, spec, dodgeGoal, 0, o.units);
+          const st = steerToPoint(u, spec, dodgeGoal, 0, o.units, mem);
           moveThrottle = FP;
           moveSteer = st.steer;
         } else if (o.tick < mem.reverseUntil) {
           moveThrottle = -Math.round(FP * 0.7);
           moveSteer = (mem.escCount + u.id) % 2 === 0 ? FP : -FP;
         } else if (o.tick < mem.escapeUntil && mem.escGoal) {
-          const st = steerToPoint(u, spec, mem.escGoal, FP * 0.3, o.units);
+          const st = steerToPoint(u, spec, mem.escGoal, FP * 0.3, o.units, mem);
           moveThrottle = st.throttle || FP;
           moveSteer = st.steer;
         } else {
@@ -678,59 +688,97 @@ globalThis.controller = {
 
           if (target && tClear && tDist <= spec.gun.maxRange * 0.96 && u.ammo !== 0) {
             const dHead = angDiff(u.heading, angleTo(u.x, u.y, target.x, target.y));
-            if (u.reload <= 18) {
-              // Settle hull completely before shot tick so dispersion collapses to minimum
+            let enemiesSeeing = 0;
+            for (const c of o.contacts) {
+              if (rules.units[c.kind]?.air) continue;
+              if (dist(u.x, u.y, c.x, c.y) <= spec.gun.maxRange * 1.08 && clearDirectShot(u, c.x, c.y, o.units, o.smokes)) {
+                enemiesSeeing++;
+              }
+            }
+            let alliesNear = 0;
+            for (const ally of aliveUnits) {
+              if (ally.id === u.id) continue;
+              if (dist(u.x, u.y, ally.x, ally.y) <= FP * 16) alliesNear++;
+            }
+            const outnumbered = enemiesSeeing >= 2 && (alliesNear + 1) < enemiesSeeing;
+
+            if (u.reload <= 10 && !(outnumbered && takingFire && u.hpFrac < FP * 0.35)) {
+              // Settle hull tightly before shot tick (0.5s) for 0 deg dispersion
               moveThrottle = 0;
               moveSteer = Math.abs(dHead) > 160
                 ? clamp(Math.round((dHead / Math.max(1, spec.turnRate)) * FP), -FP, FP)
                 : 0;
-            } else if (tDist < FP * 18 && (!obj || obj.owner === side || !inObjRing)) {
-              // Reload-window kiting with latch hysteresis (no rearClear flap; never lunges into enemy focus fire)
+            } else if (outnumbered || takingFire || u.hpFrac < FP * 0.72 || tDist < FP * 22) {
+              // Never freeze stationary under fire during 3.5s reload window!
               if (o.tick >= mem.jinkUntil) {
-                const bRad = (u.heading / FULL) * 2 * Math.PI;
-                const bx = u.x - Math.cos(bRad) * FP * 1.9;
-                const by = u.y - Math.sin(bRad) * FP * 1.9;
-                const btx = clamp(Math.floor(bx / FP), 0, W - 1);
-                const bty = clamp(Math.floor(by / FP), 0, H - 1);
-                let rearOk = isPassTile(btx, bty) && wallDist[tileIdx(btx, bty)] >= 3;
-                if (rearOk) {
-                  for (const ally of o.units) {
-                    if (!ally.alive || ally.id === u.id) continue;
-                    if (dist(bx, by, ally.x, ally.y) < FP * 2.1) { rearOk = false; break; }
+                const bRadBase = (u.heading / FULL) * 2 * Math.PI;
+                let chosen = 0;
+                let chosenSteer = 0;
+                const revAngles = [0, 0.52, -0.52];
+                for (const off of revAngles) {
+                  const bRad = bRadBase + off;
+                  const bx = u.x - Math.cos(bRad) * FP * 1.7;
+                  const by = u.y - Math.sin(bRad) * FP * 1.7;
+                  const btx = clamp(Math.floor(bx / FP), 0, W - 1);
+                  const bty = clamp(Math.floor(by / FP), 0, H - 1);
+                  let rearOk = isPassTile(btx, bty) && wallDist[tileIdx(btx, bty)] >= 1;
+                  if (rearOk) {
+                    for (const ally of o.units) {
+                      if (!ally.alive || ally.id === u.id) continue;
+                      if (dist(bx, by, ally.x, ally.y) < FP * 1.8) { rearOk = false; break; }
+                    }
+                  }
+                  if (rearOk) {
+                    chosen = -1;
+                    chosenSteer = off > 0 ? FP : off < 0 ? -FP : ((u.id + Math.floor(o.tick / 16)) % 2 === 0 ? Math.round(FP * 0.35) : -Math.round(FP * 0.35));
+                    break;
                   }
                 }
-                mem.jinkDir = rearOk ? -1 : 0;
+                mem.jinkDir = chosen;
+                mem.jinkSteer = chosenSteer;
                 mem.jinkUntil = o.tick + 8;
               }
-              moveThrottle = mem.jinkDir < 0 ? -Math.round(FP * 0.48) : 0;
-              moveSteer = Math.abs(dHead) > 120
-                ? clamp(Math.round((dHead / Math.max(1, spec.turnRate)) * FP), -FP, FP)
-                : 0;
+              if (mem.jinkDir < 0) {
+                moveThrottle = outnumbered || takingFire ? -Math.round(FP * 0.78) : -Math.round(FP * 0.52);
+                moveSteer = mem.jinkSteer;
+              } else if ((outnumbered || takingFire) && spawnField) {
+                const backPt = followField(u, spawnField);
+                if (backPt) {
+                  const st = steerToPoint(u, spec, backPt, FP * 1.5, o.units, mem);
+                  moveThrottle = st.throttle;
+                  moveSteer = st.steer;
+                }
+              } else {
+                moveThrottle = 0;
+                moveSteer = Math.abs(dHead) > 120
+                  ? clamp(Math.round((dHead / Math.max(1, spec.turnRate)) * FP), -FP, FP)
+                  : 0;
+              }
             } else if (navField) {
               const nextPt = followField(u, navField);
               if (nextPt) {
-                const st = steerToPoint(u, spec, nextPt, stopDist, o.units);
+                const st = steerToPoint(u, spec, nextPt, stopDist, o.units, mem);
                 moveThrottle = st.throttle;
                 moveSteer = st.steer;
               }
             } else if (goalPt) {
-              const st = steerToPoint(u, spec, goalPt, stopDist, o.units);
+              const st = steerToPoint(u, spec, goalPt, stopDist, o.units, mem);
               moveThrottle = st.throttle;
               moveSteer = st.steer;
             }
           } else if (navField) {
             const nextPt = followField(u, navField);
             if (nextPt) {
-              const st = steerToPoint(u, spec, nextPt, stopDist, o.units);
+              const st = steerToPoint(u, spec, nextPt, stopDist, o.units, mem);
               moveThrottle = st.throttle;
               moveSteer = st.steer;
             }
           } else if (target && tDist > spec.gun.maxRange * 0.85) {
-            const st = steerToPoint(u, spec, [target.x, target.y], spec.gun.maxRange * 0.65, o.units);
+            const st = steerToPoint(u, spec, [target.x, target.y], spec.gun.maxRange * 0.65, o.units, mem);
             moveThrottle = st.throttle;
             moveSteer = st.steer;
           } else if (goalPt) {
-            const st = steerToPoint(u, spec, goalPt, stopDist, o.units);
+            const st = steerToPoint(u, spec, goalPt, stopDist, o.units, mem);
             moveThrottle = st.throttle;
             moveSteer = st.steer;
           }
@@ -764,7 +812,7 @@ globalThis.controller = {
     const res = { units: orders };
     if (o.tick - lastSayTick >= 200) {
       lastSayTick = o.tick;
-      res.say = o.contacts.length > 0 ? "Sentinel v4 focus (" + o.contacts.length + ")" : "Sentinel v4 advancing";
+      res.say = o.contacts.length > 0 ? "Sentinel v5 focus (" + o.contacts.length + ")" : "Sentinel v5 advancing";
     }
     return res;
   },
